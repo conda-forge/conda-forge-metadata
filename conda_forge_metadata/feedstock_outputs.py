@@ -4,9 +4,28 @@ from functools import lru_cache
 from typing import Any, TypedDict
 
 import requests
+from requests.adapters import HTTPAdapter
 from ruamel.yaml import YAML
+from urllib3.util.retry import Retry
 
 from conda_forge_metadata.types import CondaPackageName
+
+_RAW_BASE_URL = "https://raw.githubusercontent.com/conda-forge/feedstock-outputs"
+_DEFAULT_TIMEOUT = (10, 30)
+
+_RETRY = Retry(
+    total=5,
+    backoff_factor=0.5,
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=frozenset({"GET"}),
+    respect_retry_after_header=True,
+    raise_on_status=False,
+)
+
+_SESSION = requests.Session()
+_ADAPTER = HTTPAdapter(max_retries=_RETRY)
+_SESSION.mount("http://", _ADAPTER)
+_SESSION.mount("https://", _ADAPTER)
 
 
 class FeedstockOutputsConfig(TypedDict):
@@ -18,9 +37,9 @@ class FeedstockOutputsConfig(TypedDict):
 @lru_cache(maxsize=1)
 def _feedstock_outputs_config(time_int: int) -> FeedstockOutputsConfig:
     ref = "main"
-    req = requests.get(
-        "https://raw.githubusercontent.com/conda-forge/feedstock-outputs/"
-        f"{ref}/config.json"
+    req = _SESSION.get(
+        f"{_RAW_BASE_URL}/{ref}/config.json",
+        timeout=_DEFAULT_TIMEOUT,
     )
     req.raise_for_status()
     return req.json()
@@ -62,9 +81,9 @@ def sharded_path(name: CondaPackageName) -> str:
 
 @lru_cache(maxsize=1)
 def _fetch_allowed_autoreg_feedstock_globs(time_int: int):
-    r = requests.get(
-        "https://raw.githubusercontent.com/conda-forge/feedstock-outputs/"
-        "main/feedstock_outputs_autoreg_allowlist.yml"
+    r = _SESSION.get(
+        f"{_RAW_BASE_URL}/main/feedstock_outputs_autoreg_allowlist.yml",
+        timeout=_DEFAULT_TIMEOUT,
     )
     r.raise_for_status()
     yaml = YAML(typ="safe")
@@ -88,16 +107,17 @@ def _package_to_feedstock(
 
     feedstocks = set()
     fs_pats = fetch_allowed_autoreg_feedstock_globs()
-    for autoreg_feedstock, pats in fs_pats.items():
+    for autoreg_feedstock, pats in (fs_pats or {}).items():
         for pat in pats:
             if fnmatch(name, pat):
                 feedstocks.add(autoreg_feedstock)
 
     ref = "main"
     path = sharded_path(name)
-    req = requests.get(
-        f"https://raw.githubusercontent.com/conda-forge/feedstock-outputs/{ref}/{path}",
-        **request_kwargs,
+    kwargs = {"timeout": _DEFAULT_TIMEOUT, **request_kwargs}
+    req = _SESSION.get(
+        f"{_RAW_BASE_URL}/{ref}/{path}",
+        **kwargs,
     )
     if not feedstocks:
         req.raise_for_status()
