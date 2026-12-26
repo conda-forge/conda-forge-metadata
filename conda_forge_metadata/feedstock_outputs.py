@@ -146,6 +146,61 @@ def package_to_feedstock(name: CondaPackageName, **request_kwargs: Any) -> list[
     return _package_to_feedstock(name, int(time.monotonic()) // 120, **request_kwargs)
 
 
+def is_output_allowed_for_feedstock(name: CondaPackageName, feedstock: str) -> bool:
+    """Check if a feedstock is allowed to build an output package name.
+
+    Intended for output validation in ``conda-forge-ci-setup``. Unlike
+    :func:`package_to_feedstock`, this avoids fetching the autoreg allowlist
+    when the output is already registered to ``feedstock`` in the sharded
+    registry.
+
+    Parameters
+    ----------
+    name : str
+        The name of the output package.
+    feedstock : str
+        The name of the feedstock, without the ``-feedstock`` suffix.
+
+    Returns
+    -------
+    allowed : bool
+        Whether the feedstock is allowed to build the output name.
+
+    Raises
+    ------
+    requests.exceptions.RequestException
+        If the sharded registry fetch fails and the autoreg allowlist does
+        not allow the output, or if the autoreg allowlist fetch fails.
+
+    """
+    assert name, "name must not be empty"
+
+    ref = "main"
+    path = sharded_path(name)
+    sharded_error: requests.exceptions.RequestException | None = None
+    try:
+        req = _SESSION.get(
+            f"{_RAW_BASE_URL}/{ref}/{path}",
+            timeout=_DEFAULT_TIMEOUT,
+        )
+        if req.status_code == 200:
+            if feedstock in req.json()["feedstocks"]:
+                return True
+        elif req.status_code != 404:
+            req.raise_for_status()
+    except requests.exceptions.RequestException as exc:
+        sharded_error = exc
+
+    fs_pats = fetch_allowed_autoreg_feedstock_globs()
+    for pat in (fs_pats or {}).get(feedstock, ()):
+        if fnmatch(name, pat):
+            return True
+
+    if sharded_error is not None:
+        raise sharded_error
+    return False
+
+
 if __name__ == "__main__":
     import sys
 

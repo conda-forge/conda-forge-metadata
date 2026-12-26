@@ -9,6 +9,7 @@ from urllib3.util.retry import Retry
 from conda_forge_metadata import feedstock_outputs
 from conda_forge_metadata.feedstock_outputs import (
     fetch_allowed_autoreg_feedstock_globs,
+    is_output_allowed_for_feedstock,
     package_to_feedstock,
 )
 
@@ -101,6 +102,7 @@ def test_default_timeouts_and_request_kwargs(monkeypatch):
     fetch_allowed_autoreg_feedstock_globs()
     assert package_to_feedstock("pkg") == ["pkg"]
     assert package_to_feedstock("pkg", timeout=30) == ["pkg"]
+    assert is_output_allowed_for_feedstock("pkg", "pkg") is True
 
     config_timeouts = [
         kwargs.get("timeout")
@@ -120,6 +122,7 @@ def test_default_timeouts_and_request_kwargs(monkeypatch):
     assert sharded_timeouts == [
         feedstock_outputs._DEFAULT_TIMEOUT,
         30,
+        feedstock_outputs._DEFAULT_TIMEOUT,
     ]
 
 
@@ -215,3 +218,88 @@ def test_package_to_feedstock_ignores_sharded_error_if_autoreg_matches(monkeypat
     monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
 
     assert package_to_feedstock("union-pkg") == ["autoreg"]
+
+
+def test_is_output_allowed_registered_skips_autoreg(monkeypatch):
+    fake = _FakeSession(
+        sharded=_DummyResponse(200, json_data={"feedstocks": ["fnox"]}),
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    assert is_output_allowed_for_feedstock("fnox", "fnox") is True
+    assert not any(url.endswith(_AUTOREG_SUFFIX) for url, _ in fake.calls)
+
+
+def test_is_output_allowed_other_registered_consults_autoreg(monkeypatch):
+    fake = _FakeSession(
+        sharded=_DummyResponse(200, json_data={"feedstocks": ["other"]}),
+        autoreg="fnox:\n  - fnox*\n",
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    assert is_output_allowed_for_feedstock("fnox-extra", "fnox") is True
+    assert any(url.endswith(_AUTOREG_SUFFIX) for url, _ in fake.calls)
+
+
+def test_is_output_allowed_404_autoreg_match(monkeypatch):
+    fake = _FakeSession(
+        sharded=_DummyResponse(404),
+        autoreg="fnox:\n  - fnox*\n",
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    assert is_output_allowed_for_feedstock("fnox", "fnox") is True
+
+
+def test_is_output_allowed_neither(monkeypatch):
+    fake = _FakeSession(
+        sharded=_DummyResponse(404),
+        autoreg="other:\n  - other*\n",
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    assert is_output_allowed_for_feedstock("fnox", "fnox") is False
+
+
+def test_is_output_allowed_other_registered_autoreg_no_match(monkeypatch):
+    fake = _FakeSession(
+        sharded=_DummyResponse(200, json_data={"feedstocks": ["other"]}),
+        autoreg="other:\n  - other*\n",
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    assert is_output_allowed_for_feedstock("fnox", "fnox") is False
+
+
+def test_is_output_allowed_sharded_503_autoreg_match(monkeypatch):
+    fake = _FakeSession(
+        sharded=_DummyResponse(503),
+        autoreg="fnox:\n  - fnox*\n",
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    assert is_output_allowed_for_feedstock("fnox", "fnox") is True
+
+
+def test_is_output_allowed_sharded_503_no_autoreg_match_raises(monkeypatch):
+    fake = _FakeSession(
+        sharded=_DummyResponse(503),
+        autoreg="other:\n  - other*\n",
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    with pytest.raises(requests.exceptions.HTTPError) as excinfo:
+        is_output_allowed_for_feedstock("fnox", "fnox")
+    assert excinfo.value.response.status_code == 503
+
+
+def test_is_output_allowed_sharded_connection_error_raises(monkeypatch):
+    error = requests.exceptions.ConnectionError("connection refused")
+    fake = _FakeSession(
+        sharded=error,
+        autoreg="other:\n  - other*\n",
+    )
+    monkeypatch.setattr(feedstock_outputs, "_SESSION", fake)
+
+    with pytest.raises(requests.exceptions.ConnectionError):
+        is_output_allowed_for_feedstock("fnox", "fnox")
