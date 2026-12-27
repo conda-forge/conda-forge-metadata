@@ -4,9 +4,28 @@ from functools import lru_cache
 from typing import Any, TypedDict
 
 import requests
+from requests.adapters import HTTPAdapter
 from ruamel.yaml import YAML
+from urllib3.util.retry import Retry
 
 from conda_forge_metadata.types import CondaPackageName
+
+_RAW_BASE_URL = "https://raw.githubusercontent.com/conda-forge/feedstock-outputs"
+_DEFAULT_TIMEOUT = (10, 30)
+
+_RETRY = Retry(
+    total=5,
+    backoff_factor=0.5,
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=frozenset({"GET"}),
+    respect_retry_after_header=True,
+    raise_on_status=False,
+)
+
+_SESSION = requests.Session()
+_ADAPTER = HTTPAdapter(max_retries=_RETRY)
+_SESSION.mount("http://", _ADAPTER)
+_SESSION.mount("https://", _ADAPTER)
 
 
 class FeedstockOutputsConfig(TypedDict):
@@ -18,9 +37,9 @@ class FeedstockOutputsConfig(TypedDict):
 @lru_cache(maxsize=1)
 def _feedstock_outputs_config(time_int: int) -> FeedstockOutputsConfig:
     ref = "main"
-    req = requests.get(
-        "https://raw.githubusercontent.com/conda-forge/feedstock-outputs/"
-        f"{ref}/config.json"
+    req = _SESSION.get(
+        f"{_RAW_BASE_URL}/{ref}/config.json",
+        timeout=_DEFAULT_TIMEOUT,
     )
     req.raise_for_status()
     return req.json()
@@ -62,9 +81,9 @@ def sharded_path(name: CondaPackageName) -> str:
 
 @lru_cache(maxsize=1)
 def _fetch_allowed_autoreg_feedstock_globs(time_int: int):
-    r = requests.get(
-        "https://raw.githubusercontent.com/conda-forge/feedstock-outputs/"
-        "main/feedstock_outputs_autoreg_allowlist.yml"
+    r = _SESSION.get(
+        f"{_RAW_BASE_URL}/main/feedstock_outputs_autoreg_allowlist.yml",
+        timeout=_DEFAULT_TIMEOUT,
     )
     r.raise_for_status()
     yaml = YAML(typ="safe")
@@ -88,16 +107,17 @@ def _package_to_feedstock(
 
     feedstocks = set()
     fs_pats = fetch_allowed_autoreg_feedstock_globs()
-    for autoreg_feedstock, pats in fs_pats.items():
+    for autoreg_feedstock, pats in (fs_pats or {}).items():
         for pat in pats:
             if fnmatch(name, pat):
                 feedstocks.add(autoreg_feedstock)
 
     ref = "main"
     path = sharded_path(name)
-    req = requests.get(
-        f"https://raw.githubusercontent.com/conda-forge/feedstock-outputs/{ref}/{path}",
-        **request_kwargs,
+    kwargs = {"timeout": _DEFAULT_TIMEOUT, **request_kwargs}
+    req = _SESSION.get(
+        f"{_RAW_BASE_URL}/{ref}/{path}",
+        **kwargs,
     )
     if not feedstocks:
         req.raise_for_status()
@@ -124,6 +144,61 @@ def package_to_feedstock(name: CondaPackageName, **request_kwargs: Any) -> list[
 
     """
     return _package_to_feedstock(name, int(time.monotonic()) // 120, **request_kwargs)
+
+
+def is_output_allowed_for_feedstock(name: CondaPackageName, feedstock: str) -> bool:
+    """Check if a feedstock is allowed to build an output package name.
+
+    Intended for output validation in ``conda-forge-ci-setup``. Unlike
+    :func:`package_to_feedstock`, this avoids fetching the autoreg allowlist
+    when the output is already registered to ``feedstock`` in the sharded
+    registry.
+
+    Parameters
+    ----------
+    name : str
+        The name of the output package.
+    feedstock : str
+        The name of the feedstock, without the ``-feedstock`` suffix.
+
+    Returns
+    -------
+    allowed : bool
+        Whether the feedstock is allowed to build the output name.
+
+    Raises
+    ------
+    requests.exceptions.RequestException
+        If the sharded registry fetch fails and the autoreg allowlist does
+        not allow the output, or if the autoreg allowlist fetch fails.
+
+    """
+    assert name, "name must not be empty"
+
+    ref = "main"
+    path = sharded_path(name)
+    sharded_error: requests.exceptions.RequestException | None = None
+    try:
+        req = _SESSION.get(
+            f"{_RAW_BASE_URL}/{ref}/{path}",
+            timeout=_DEFAULT_TIMEOUT,
+        )
+        if req.status_code == 200:
+            if feedstock in req.json()["feedstocks"]:
+                return True
+        elif req.status_code != 404:
+            req.raise_for_status()
+    except requests.exceptions.RequestException as exc:
+        sharded_error = exc
+
+    fs_pats = fetch_allowed_autoreg_feedstock_globs()
+    for pat in (fs_pats or {}).get(feedstock, ()):
+        if fnmatch(name, pat):
+            return True
+
+    if sharded_error is not None:
+        raise sharded_error
+    return False
 
 
 if __name__ == "__main__":
